@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import QuartzCore
 import Observation
 
 enum AdmissionWindowKind: String, Codable, Equatable {
@@ -911,6 +913,8 @@ struct SchoolRowIdentity: View {
     @State private var starScale = 1.0
     @State private var starFillProgress = 1.0
     @State private var sparkleProgress = 1.0
+    @State private var starAnimationTask: Task<Void, Never>?
+    @Environment(\.isPopoverActive) private var isPopoverActive
 
     let schoolName: String
     let programName: String
@@ -970,6 +974,10 @@ struct SchoolRowIdentity: View {
                     }
                 }
                 .help(isStarred ? "Remove star" : "Star application")
+                .onChange(of: isPopoverActive) { _, active in
+                    if !active { resetStarAnimation() }
+                }
+                .onDisappear { resetStarAnimation() }
             }
 
             Text(facultyName)
@@ -980,6 +988,7 @@ struct SchoolRowIdentity: View {
     }
 
     private func toggleStar() {
+        starAnimationTask?.cancel()
         if isStarred {
             resetStarAnimation()
             onToggleStar()
@@ -995,8 +1004,9 @@ struct SchoolRowIdentity: View {
         starFillProgress = 0
         starScale = 0.9
 
-        Task { @MainActor in
+        starAnimationTask = Task { @MainActor in
             await Task.yield()
+            guard !Task.isCancelled else { return }
 
             withAnimation(.spring(duration: 0.38, bounce: 0.34)) {
                 starScale = 1.14
@@ -1005,17 +1015,29 @@ struct SchoolRowIdentity: View {
                 sparkleProgress = 1
             }
 
-            try? await Task.sleep(for: .seconds(0.08))
+            do {
+                try await Task.sleep(for: .seconds(0.08))
+            } catch {
+                return
+            }
             withAnimation(.easeInOut(duration: 0.34)) {
                 starFillProgress = 1
             }
 
-            try? await Task.sleep(for: .seconds(0.22))
+            do {
+                try await Task.sleep(for: .seconds(0.22))
+            } catch {
+                return
+            }
             withAnimation(.spring(duration: 0.28, bounce: 0.16)) {
                 starScale = 1
             }
 
-            try? await Task.sleep(for: .seconds(0.3))
+            do {
+                try await Task.sleep(for: .seconds(0.3))
+            } catch {
+                return
+            }
             withAnimation(.easeOut(duration: 0.14)) {
                 isLightingStar = false
             }
@@ -1023,6 +1045,8 @@ struct SchoolRowIdentity: View {
     }
 
     private func resetStarAnimation() {
+        starAnimationTask?.cancel()
+        starAnimationTask = nil
         isLightingStar = false
         starScale = 1
         starFillProgress = 1
@@ -1118,25 +1142,114 @@ struct StatusDot: View {
     }
 }
 
-private struct PulsingStatusDot: View {
-    @State private var isGlowing = false
+private struct PulsingStatusDot: NSViewRepresentable {
     let color: Color
 
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 7, height: 7)
-            .scaleEffect(isGlowing ? 1.45 : 1)
-            .opacity(isGlowing ? 1 : 0.5)
-            .shadow(
-                color: color.opacity(isGlowing ? 1 : 0.35),
-                radius: isGlowing ? 7 : 1
+    func makeNSView(context: Context) -> PulseDotView {
+        PulseDotView()
+    }
+
+    func updateNSView(_ view: PulseDotView, context: Context) {
+        view.setColor(NSColor(color))
+    }
+
+    static func dismantleNSView(_ view: PulseDotView, coordinator: ()) {
+        view.tearDown()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PulseDotView, context: Context) -> CGSize? {
+        CGSize(width: 7, height: 7)
+    }
+}
+
+private final class PulseDotView: NSView {
+    private let dot = CALayer()
+    private var isTornDown = false
+
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: 7, height: 7))
+        wantsLayer = true
+        dot.bounds = CGRect(x: 0, y: 0, width: 7, height: 7)
+        dot.cornerRadius = 3.5
+        dot.shadowOffset = .zero
+        dot.shadowRadius = 7
+        dot.shadowOpacity = 1
+        dot.shadowPath = CGPath(ellipseIn: dot.bounds, transform: nil)
+        layer?.addSublayer(dot)
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+    }
+
+    func setColor(_ color: NSColor) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.backgroundColor = color.cgColor
+        dot.shadowColor = color.cgColor
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(updateAnimation),
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: window
             )
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                    isGlowing = true
-                }
-            }
+        }
+        updateAnimation()
+    }
+
+    @objc private func updateAnimation() {
+        guard !isTornDown, let window, window.occlusionState.contains(.visible) else {
+            stopAnimating()
+            return
+        }
+        guard dot.animation(forKey: "pulse") == nil else { return }
+
+        // Animate in the render server rather than updating SwiftUI every frame.
+        // A fixed shadow path avoids recalculating the glow's shape.
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 1
+        scale.toValue = 1.45
+        scale.duration = 0.75
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = 0.5
+        opacity.toValue = 1
+        opacity.duration = 0.75
+        let pulse = CAAnimationGroup()
+        pulse.animations = [scale, opacity]
+        pulse.duration = 0.75
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        dot.add(pulse, forKey: "pulse")
+    }
+
+    func tearDown() {
+        isTornDown = true
+        NotificationCenter.default.removeObserver(self)
+        stopAnimating()
+    }
+
+    func stopAnimating() {
+        dot.removeAllAnimations()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 }
 

@@ -17,6 +17,7 @@ final class CollegeApplicationsAppDelegate: NSObject, NSApplicationDelegate, NSP
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
     private var hostingController: NSHostingController<ContentView>?
+    private var isPopoverClosed = true
     private var canReleaseContent = false
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
@@ -32,6 +33,7 @@ final class CollegeApplicationsAppDelegate: NSObject, NSApplicationDelegate, NSP
     }
 
     func popoverWillShow(_ notification: Notification) {
+        isPopoverClosed = false
         configureDismissalMonitors()
     }
 
@@ -49,9 +51,13 @@ final class CollegeApplicationsAppDelegate: NSObject, NSApplicationDelegate, NSP
         hostingController?.rootView.isPopoverActive = false
         removeDismissalMonitors()
 
-        // Keep an editor or detail screen intact, including unsaved form state.
-        // The idle list can be rebuilt from persisted data on the next opening.
-        if canReleaseContent {
+        isPopoverClosed = true
+        releaseIdleContent()
+    }
+
+    private func releaseIdleContent() {
+        // Keep unsaved editors and detail screens intact.
+        if isPopoverClosed && canReleaseContent {
             popover.contentViewController = nil
             hostingController = nil
             canReleaseContent = false
@@ -171,7 +177,14 @@ final class CollegeApplicationsAppDelegate: NSObject, NSApplicationDelegate, NSP
             let content = ContentView(
                 maximumListHeight: availableContentHeight,
                 onReleaseEligibilityChange: { [weak self] canRelease in
-                    self?.canReleaseContent = canRelease
+                    guard let self else { return }
+                    self.canReleaseContent = canRelease
+                    if canRelease && self.isPopoverClosed {
+                        // Let SwiftUI finish its update before releasing its host.
+                        Task { @MainActor [weak self] in
+                            self?.releaseIdleContent()
+                        }
+                    }
                 }
             )
             if let hostingController {
